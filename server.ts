@@ -1,3 +1,4 @@
+import { createCounterDefaults } from './client/src/lib/counterDefaults';
 import express, { Request, Response } from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -5,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
 import { createHash, randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { createNativeHandlers, recoverNativeStorage } from './server/native-windows/native-endpoints.mjs';
 import { isNativeRoute, registerNativeRoutes } from './server/native-windows/native-route-policy.mjs';
 import { createClippFiscalReader } from './server/native-windows/clipp-fiscal-readonly.mjs';
@@ -30,7 +32,7 @@ const CLOUD_SYNC_TOKEN = process.env.CLOUD_SYNC_TOKEN || '';
 const ENABLE_CLOUD_PUSH = process.env.ENABLE_CLOUD_PUSH === '1';
 const CLOUD_KEEPALIVE_MS = Math.max(
   60_000,
-  Number(process.env.CLOUD_KEEPALIVE_MS || 10 * 60_000),
+  Number(process.env.CLOUD_KEEPALIVE_MS || 4 * 60_000),
 );
 const normalizeAuthValue = (v: unknown) =>
   String(v ?? '')
@@ -287,6 +289,9 @@ const appendSyncAudit = (payload: Record<string, any>) => {
     console.error('[SyncAudit] Falha ao gravar log:', e);
   }
 };
+
+const normalizeSalesPassword = (value: unknown) =>
+  typeof value === 'string' ? value.trim() : '';
 
 const ensureSyncMeta = () => {
   if (!dataStore._syncMeta || typeof dataStore._syncMeta !== 'object') {
@@ -924,7 +929,6 @@ function mergeProgramCaixaBranch(
       const nextDay = nextStore?.[date] || {};
 
       CAIXA_ITEM_CATEGORIES.forEach((category) => {
-        if (!Object.prototype.hasOwnProperty.call(incomingDay, category)) return;
         const currentItems = Array.isArray(currentDay?.[category]) ? currentDay[category] : [];
         const incomingItems = Array.isArray((incomingDay as any)?.[category]) ? (incomingDay as any)[category] : [];
         const incomingKeyCounts = new Map<string, number>();
@@ -936,6 +940,36 @@ function mergeProgramCaixaBranch(
         currentItems.forEach((item: any) => {
           const itemKey = getCaixaItemKey(item);
           if (consumeKeyCount(incomingKeyCounts, itemKey)) return;
+
+          // Uma edicao pode mover o mesmo item entre PIX, dinheiro, cartao e
+          // boleto. Nesse caso ele desaparece da categoria antiga, mas nao foi
+          // excluido: o mesmo ID passa a existir em outra categoria do payload.
+          // Tratar o movimento antes da protecao contra exclusao evita restaurar
+          // a copia antiga e somar o valor duas vezes.
+          const movedToCategory = CAIXA_ITEM_CATEGORIES.find((candidateCategory) => {
+            if (candidateCategory === category) return false;
+            const candidateItems = Array.isArray((incomingDay as any)?.[candidateCategory])
+              ? (incomingDay as any)[candidateCategory]
+              : [];
+            return candidateItems.some((candidate: any) => getCaixaItemKey(candidate) === itemKey);
+          });
+          if (movedToCategory) {
+            appendCaixaMovementLog({
+              ts: getLocalDateTimeString(),
+              event: 'program_item_move_accepted',
+              source: 'program',
+              storeId,
+              date,
+              fromCategory: category,
+              toCategory: movedToCategory,
+              itemKey,
+              description: getCaixaItemDescription(item),
+              total: Number(getCaixaItemTotal(item).toFixed(2)),
+              clientId: sanitizeLogText(context.clientId),
+              machineName: sanitizeLogText(context.machineName),
+            });
+            return;
+          }
 
           const hasExplicitDelete = events.some((event) =>
             programDeleteEventMatchesItem(event, { storeId, date, category, item })
@@ -1435,8 +1469,70 @@ const DATA_DIR = path.dirname(DATA_FILE);
 const CLOUD_SYNC_QUEUE_FILE = path.join(path.dirname(DATA_FILE), 'cloud-sync-pending.json');
 const FISCAL_SUMMARY_DIR = path.join(DATA_DIR, 'resumo-fiscal');
 const FISCAL_SUMMARY_FILE = path.join(FISCAL_SUMMARY_DIR, 'resumo-6-meses.json');
-const SEFAZ_PENDING_DIR = path.join(process.env.LOCALAPPDATA || '', 'Danado SIM', 'Fiscal', 'SEFAZ');
+const DEFAULT_FISCAL_ARCHIVE_DIR = path.join(DATA_DIR, 'arquivo-fiscal-central');
+function getFiscalArchiveDir() {
+  const configured = String(dataStore?.settings?.fiscalArchivePath
+    || process.env.FISCAL_ARCHIVE_DIR || '').trim();
+  if (!configured) return path.resolve(DEFAULT_FISCAL_ARCHIVE_DIR);
+  // Caminhos relativos acompanham a pasta data quando o sistema for restaurado
+  // em outro disco ou diretório. Caminhos absolutos continuam permitidos.
+  return path.resolve(path.isAbsolute(configured) ? configured : path.join(DATA_DIR, configured));
+}
+// O Node pode iniciar como SYSTEM antes do login do Windows. Nesse caso,
+// LOCALAPPDATA aponta para o perfil do sistema, enquanto o Danado SIM+ salva
+// o cache SEFAZ no perfil do usuário. Esta opção liga os dois processos.
+const SEFAZ_PENDING_DIR = path.resolve(process.env.SEFAZ_PENDING_DIR
+  || path.join(process.env.LOCALAPPDATA || '', 'Danado SIM', 'Fiscal', 'SEFAZ'));
 const DAILY_BACKUP_DIR = path.resolve(process.cwd(), 'backups-diarios');
+const integrityFile = path.join(DAILY_BACKUP_DIR, 'integridade-base.json');
+let integrityBlocked = false;
+let integrityBaseline: Record<string, number> = {};
+
+function storageCounts(snapshot: Record<string, any>) {
+  const counts: Record<string, number> = {};
+  for (const branch of ['caixa', 'fechamento', 'lancamentos']) {
+    for (const [store, days] of Object.entries(snapshot[branch] || {})) {
+      counts[`${branch}/${store}`] = Object.keys(days || {}).length;
+    }
+  }
+  let purchaseTotal = 0;
+  for (const [month, rows] of Object.entries(snapshot.settings?.purchaseEntries || {})) {
+    if (!Array.isArray(rows)) continue;
+    const year = month.slice(0, 4);
+    counts[`compras/${year}`] = (counts[`compras/${year}`] || 0) + rows.length;
+    purchaseTotal += rows.length;
+  }
+  counts['compras/total'] = purchaseTotal;
+  return counts;
+}
+
+function checkStorageIntegrity(snapshot: Record<string, any> | null, phase: string, source = 'server') {
+  if (integrityBlocked) throw new Error('Base bloqueada para recuperação.');
+  const observed = snapshot ? storageCounts(snapshot) : {};
+  const losses = Object.entries(integrityBaseline).flatMap(([section, expected]) => {
+    const actual = observed[section] ?? 0;
+    return expected >= 5 && (actual === 0 || (expected - actual >= 10 && actual <= expected / 2))
+      ? [{ section, expected, actual }] : [];
+  });
+  if (snapshot && !losses.length) return;
+  integrityBlocked = true;
+  const event = {
+    ts: getLocalDateTimeString(), event: 'storage_integrity_blocked', phase, source,
+    reason: snapshot ? 'large_history_loss' : 'base_missing_or_unreadable',
+    dataFile: DATA_FILE, losses,
+    files: Object.fromEntries(Object.entries(splitDirs).map(([key, dir]) =>
+      [key, listJsonFiles(dir).map(file => path.basename(file))])),
+  };
+  appendSyncAudit(event);
+  console.error('[StorageGuard]', JSON.stringify(event));
+  throw new Error('Integridade da base não confirmada. Consulte o log de auditoria.');
+}
+
+function recordStorageIntegrity(snapshot: Record<string, any>) {
+  const counts = storageCounts(snapshot);
+  safeWriteJson(integrityFile, { counts });
+  integrityBaseline = counts;
+}
 let lastDailyBackupDate = '';
 
 try {
@@ -1455,6 +1551,12 @@ const splitDirs = {
 };
 
 const pad2 = (value: number | string) => String(value).padStart(2, '0');
+const MIN_OPERATION_YEAR = 2022;
+
+function isDateBeforeMinimum(value: any) {
+  const match = String(value || '').match(/^(\d{4})-\d{2}(?:-\d{2})?$/);
+  return !!match && Number(match[1]) < MIN_OPERATION_YEAR;
+}
 
 function safeFilePart(value: any) {
   return String(value || '')
@@ -1467,9 +1569,14 @@ function safeFilePart(value: any) {
 
 function safeWriteJson(filePath: string, data: any) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const serialized = JSON.stringify(data, null, 2);
+  try {
+    if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf-8') === serialized) return false;
+  } catch {}
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+  fs.writeFileSync(tmp, serialized, 'utf-8');
   fs.renameSync(tmp, filePath);
+  return true;
 }
 
 function readJsonFile(filePath: string) {
@@ -1525,8 +1632,12 @@ function splitStoreDateBranch(branch: any, mode: 'semester' | 'year') {
 }
 
 function writeStoreDateBranch(dir: string, branch: any, mode: 'semester' | 'year') {
-  clearJsonFiles(dir);
+  fs.mkdirSync(dir, { recursive: true });
   const grouped = splitStoreDateBranch(branch, mode);
+  const expectedFiles = new Set(Object.keys(grouped).map((fileKey) => `${fileKey}.json`));
+  for (const filePath of listJsonFiles(dir)) {
+    if (!expectedFiles.has(path.basename(filePath))) fs.unlinkSync(filePath);
+  }
   for (const [fileKey, payload] of Object.entries(grouped)) {
     safeWriteJson(path.join(dir, `${fileKey}.json`), payload);
   }
@@ -1557,8 +1668,13 @@ function splitPurchaseEntriesByYear(purchaseEntries: any) {
 }
 
 function writePurchaseEntries(purchaseEntries: any) {
-  clearJsonFiles(splitDirs.compras);
+  fs.mkdirSync(splitDirs.compras, { recursive: true });
   const grouped = splitPurchaseEntriesByYear(purchaseEntries);
+  const expectedFiles = new Set(Object.keys(grouped)
+    .map((year) => `compras-${safeFilePart(year)}.json`));
+  for (const filePath of listJsonFiles(splitDirs.compras)) {
+    if (!expectedFiles.has(path.basename(filePath))) fs.unlinkSync(filePath);
+  }
   for (const [year, payload] of Object.entries(grouped)) {
     safeWriteJson(path.join(splitDirs.compras, `compras-${safeFilePart(year)}.json`), payload);
   }
@@ -1678,21 +1794,27 @@ function loadDataFromFile() {
 }
 
 // Função para salvar dados no arquivo
-function saveDataToFile(data: Record<string, any>) {
+function saveDataToFile(data: Record<string, any>, source = 'server') {
+  checkStorageIntegrity(data, 'save', source);
   try {
     writeStoreDateBranch(splitDirs.caixa, data.caixa || {}, 'semester');
     writeStoreDateBranch(splitDirs.fechamento, data.fechamento || {}, 'year');
     writeStoreDateBranch(splitDirs.lancamentos, data.lancamentos || {}, 'year');
     writePurchaseEntries(data.settings?.purchaseEntries || {});
     safeWriteJson(DATA_FILE, buildLightDataFile(data));
+    recordStorageIntegrity(data);
     scheduleCloudPush();
   } catch (error) {
+    integrityBlocked = true;
+    appendSyncAudit({ ts: getLocalDateTimeString(), event: 'storage_write_failed', source, dataFile: DATA_FILE });
     console.error('[Server] Erro ao salvar dados:', error);
+    throw error;
   }
 }
 
 function createDailyBackup(reason = 'automatico') {
   try {
+    checkStorageIntegrity(dataStore, 'daily_backup');
     const now = new Date();
     const pad = (value: number, size = 2) => String(value).padStart(size, '0');
     const dateKey = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
@@ -1708,7 +1830,7 @@ function createDailyBackup(reason = 'automatico') {
       sourceFile: DATA_FILE,
       data: dataStore,
     };
-    fs.writeFileSync(filePath, JSON.stringify(snapshot, null, 2), 'utf-8');
+    safeWriteJson(filePath, snapshot);
     lastDailyBackupDate = dateKey;
     console.log(`[Backup] Backup diario criado: ${filePath}`);
     return filePath;
@@ -1762,6 +1884,29 @@ const buildCloudSyncPayload = (cloudSyncId: string) => ({
   fechamento: dataStore.fechamento || {},
   lancamentos: dataStore.lancamentos || {},
 });
+
+const buildCloudSyncChunks = (payload: Record<string, any>, queueId: string) => {
+  const settings = { ...(payload.settings || {}) };
+  const purchaseEntries = settings.purchaseEntries;
+  const purchaseOptions = settings.purchaseOptions;
+  const fiscalMobileSummary = settings.fiscalMobileSummary;
+  delete settings.purchaseEntries;
+  delete settings.purchaseOptions;
+  delete settings.fiscalMobileSummary;
+  const base = { source: payload.source || 'site' };
+  const chunks = [
+    { name: 'base', data: { ...base, settings, stores: payload.stores || {}, debts: payload.debts || [], saldoDia: payload.saldoDia || 0 } },
+    { name: 'caixa', data: { ...base, caixa: payload.caixa || {} } },
+    { name: 'fechamento', data: { ...base, fechamento: payload.fechamento || {} } },
+    { name: 'lancamentos', data: { ...base, lancamentos: payload.lancamentos || {} } },
+    { name: 'compras', data: { ...base, settings: { purchaseEntries: purchaseEntries || {}, purchaseOptions: purchaseOptions || {} } } },
+    { name: 'fiscal', data: { ...base, settings: { fiscalMobileSummary: fiscalMobileSummary || null } } },
+  ];
+  return chunks.map((chunk, index) => {
+    const cloudSyncId = `${queueId}-${index + 1}-${chunk.name}`;
+    return { ...chunk, cloudSyncId, data: { ...chunk.data, cloudSyncId } };
+  });
+};
 
 const persistCloudSyncQueue = () => {
   try {
@@ -1832,6 +1977,7 @@ function armCloudPush(delayMs: number) {
 }
 
 async function pushDataToCloud() {
+  if (integrityBlocked) return;
   if (!ENABLE_CLOUD_PUSH || !CLOUD_SYNC_URL || !CLOUD_SYNC_TOKEN || !cloudSyncQueue) return;
   if (cloudPushInFlight) {
     cloudPushQueued = true;
@@ -1847,33 +1993,32 @@ async function pushDataToCloud() {
 
   cloudPushInFlight = true;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 25_000);
+  const timeout = setTimeout(() => controller.abort(), 90_000);
   try {
-    const resp = await fetch(CLOUD_SYNC_URL, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-sync-token': CLOUD_SYNC_TOKEN,
-        'x-cloud-sync-id': queued.id,
-      },
-      body: JSON.stringify(queued.payload),
-      signal: controller.signal,
-    });
-    const responseText = await resp.text().catch(() => '');
-    let responseBody: any = null;
-    try {
-      responseBody = responseText ? JSON.parse(responseText) : null;
-    } catch {
-      responseBody = null;
-    }
-
-    const confirmed =
-      resp.ok &&
-      responseBody?.success === true &&
-      responseBody?.cloudSyncId === queued.id;
-
-    if (!confirmed) {
-      throw new Error(summarizeCloudSyncHttpError(resp.status, responseText, responseBody));
+    const chunks = buildCloudSyncChunks(queued.payload, queued.id);
+    for (const chunk of chunks) {
+      const resp = await fetch(CLOUD_SYNC_URL, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-sync-token': CLOUD_SYNC_TOKEN,
+          'x-cloud-sync-id': chunk.cloudSyncId,
+        },
+        body: JSON.stringify(chunk.data),
+        signal: controller.signal,
+      });
+      const responseText = await resp.text().catch(() => '');
+      let responseBody: any = null;
+      try {
+        responseBody = responseText ? JSON.parse(responseText) : null;
+      } catch {
+        responseBody = null;
+      }
+      const confirmed = resp.ok && responseBody?.success === true
+        && responseBody?.cloudSyncId === chunk.cloudSyncId;
+      if (!confirmed) {
+        throw new Error(`${chunk.name}: ${summarizeCloudSyncHttpError(resp.status, responseText, responseBody)}`);
+      }
     }
 
     if (cloudSyncQueue?.id === queued.id) {
@@ -2109,6 +2254,9 @@ app.post('/logout', (_req: Request, res: Response) => {
 // Escrita só é permitida com token enviado pelo servidor local.
 app.use((req: Request, res: Response, next) => {
   const isApiRoute = req.path.startsWith('/api/');
+  if (isApiRoute && integrityBlocked) {
+    return res.status(503).json({ success: false, message: 'Base bloqueada para recuperação. Consulte a auditoria do servidor.' });
+  }
   const isAuthRoute = req.path === '/login' || req.path === '/logout';
   const isAuthenticatedNativeRoute = isNativeRoute(req.method, req.path);
   const providedSyncToken = String(req.headers['x-sync-token'] || '');
@@ -2165,6 +2313,24 @@ let dataStore: Record<string, any> = {
 
 // Recuperar primeiro qualquer transação nativa interrompida. O servidor não
 // começa a atender requisições se o diário não puder ser resolvido.
+const integrityReference = readJsonFile(integrityFile);
+if (integrityReference?.counts) {
+  integrityBaseline = integrityReference.counts;
+} else {
+  const recentBackups = listJsonFiles(DAILY_BACKUP_DIR)
+    .filter(file => path.basename(file).startsWith('backup-completo-')).sort().slice(-3);
+  for (const file of recentBackups) {
+    const snapshot = readJsonFile(file)?.data;
+    if (!snapshot) continue;
+    for (const [section, count] of Object.entries(storageCounts(snapshot))) {
+      integrityBaseline[section] = Math.max(integrityBaseline[section] || 0, count);
+    }
+  }
+}
+const pendingStorageJournal = path.join(DATA_DIR, '.native-transaction.json');
+if (fs.existsSync(pendingStorageJournal)) {
+  checkStorageIntegrity(readJsonFile(pendingStorageJournal)?.before ?? null, 'journal_recovery');
+}
 const nativeRecovery = recoverNativeStorage({ dataDir: DATA_DIR, dataFile: DATA_FILE });
 if (nativeRecovery.result !== 'none') {
   console.log(`[NativeStorage] Recuperação na inicialização: ${nativeRecovery.result}`);
@@ -2172,8 +2338,12 @@ if (nativeRecovery.result !== 'none') {
 
 // Carregar dados do arquivo na inicialização
 const loadedData = nativeRecovery.data || loadDataFromFile();
+checkStorageIntegrity(loadedData, 'startup');
 if (loadedData) {
   dataStore = loadedData;
+  if (!normalizeSalesPassword(dataStore.settings?.senhaVendas)) {
+    appendSyncAudit({ ts: getLocalDateTimeString(), event: 'sales_password_missing_on_startup', source: 'server' });
+  }
   console.log('[Server] Dados carregados do arquivo');
   const startupLancamentosSync = syncLancamentosFromFechamento(
     dataStore.lancamentos || {},
@@ -2208,7 +2378,14 @@ const nativeHandlers = createNativeHandlers({
   backupDir: DAILY_BACKUP_DIR,
   secret: NATIVE_SESSION_SECRET,
   enabled: true,
-  afterCommit: () => scheduleCloudPush(),
+  beforeCommit: (next: Record<string, any>) => checkStorageIntegrity(next, 'native_write', 'program'),
+  afterCommit: (next: Record<string, any>) => {
+    recordStorageIntegrity(next);
+    scheduleCloudPush();
+  },
+  auditSalesPasswordRestore: (event: string, req: Request) => appendSyncAudit({
+    ts: getLocalDateTimeString(), event, source: 'native_restore', clientIp: getClientIp(req),
+  }),
   fiscalReader: sharedFiscalReader,
   priceService: createClippPriceService({
     dataDir: DATA_DIR,
@@ -2216,9 +2393,15 @@ const nativeHandlers = createNativeHandlers({
     user: process.env.CLIPP_PRICE_DB_USER || '',
     password: process.env.CLIPP_PRICE_DB_PASSWORD || '',
     stores: {
-      loja1: { database: process.env.CLIPP_DATABASE || '' },
-      loja2: { database: process.env.CLIPP_DATABASE_LOJA2 || '' },
-      loja3: { database: process.env.CLIPP_DATABASE_LOJA3 || '' },
+      loja1: { database: process.env.CLIPP_DATABASE || '',
+        user: process.env.CLIPP_PRICE_DB_USER_LOJA1 || process.env.CLIPP_PRICE_DB_USER || '',
+        password: process.env.CLIPP_PRICE_DB_PASSWORD_LOJA1 || process.env.CLIPP_PRICE_DB_PASSWORD || '' },
+      loja2: { database: process.env.CLIPP_DATABASE_LOJA2 || '',
+        user: process.env.CLIPP_PRICE_DB_USER_LOJA2 || process.env.CLIPP_PRICE_DB_USER || '',
+        password: process.env.CLIPP_PRICE_DB_PASSWORD_LOJA2 || process.env.CLIPP_PRICE_DB_PASSWORD || '' },
+      loja3: { database: process.env.CLIPP_DATABASE_LOJA3 || '',
+        user: process.env.CLIPP_PRICE_DB_USER_LOJA3 || process.env.CLIPP_PRICE_DB_USER || '',
+        password: process.env.CLIPP_PRICE_DB_PASSWORD_LOJA3 || process.env.CLIPP_PRICE_DB_PASSWORD || '' },
     },
   }),
 });
@@ -2227,6 +2410,55 @@ registerNativeRoutes(app, nativeHandlers);
 const fiscalSummaryRefreshMs = Math.max(30_000,
   Number(process.env.FISCAL_SUMMARY_REFRESH_MS || 30_000));
 let fiscalSummaryRefreshing = false;
+const fiscalCollectorExecutable = path.resolve(process.cwd(), 'tools', 'fiscal-collector', 'Danado Fiscal Collector.exe');
+// O coletor recebe do Node as regras atuais de período, lote e prioridades definidas no .env.clipp.
+let fiscalCollectorRunning = false;
+let clippArchiveImportRunning = false;
+function runClippArchiveImport() {
+  if (clippArchiveImportRunning) return;
+  const importScript = path.resolve(process.cwd(), 'scripts', 'build-fiscal-archive.mjs');
+  const indexScript = path.resolve(process.cwd(), 'scripts', 'build-fiscal-archive-index.mjs');
+  if (!fs.existsSync(importScript) || !fs.existsSync(indexScript)) return;
+  clippArchiveImportRunning = true;
+  const runScript = (script: string, done: (code: number | null) => void) => {
+    const child = spawn(process.execPath, [script], {
+      cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', chunk => console.log(`[Fiscal/Arquivo] ${String(chunk).trim()}`));
+    child.stderr.on('data', chunk => console.error(`[Fiscal/Arquivo] ${String(chunk).trim()}`));
+    child.once('close', done);
+  };
+  runScript(importScript, importCode => {
+    if (importCode !== 0) {
+      clippArchiveImportRunning = false;
+      console.error(`[Fiscal/Arquivo] Importação do Clipp terminou com código ${importCode}.`);
+      return;
+    }
+    runScript(indexScript, indexCode => {
+      clippArchiveImportRunning = false;
+      console.log(`[Fiscal/Arquivo] Índice atualizado com código ${indexCode}.`);
+      void refreshFiscalSummary(true);
+    });
+  });
+}
+function runFiscalCollector() {
+  if (fiscalCollectorRunning || !fs.existsSync(fiscalCollectorExecutable)) return;
+  fiscalCollectorRunning = true;
+  const archiveDir = getFiscalArchiveDir();
+  fs.mkdirSync(archiveDir, { recursive: true });
+  const child = spawn(fiscalCollectorExecutable, [], {
+    cwd: process.cwd(),
+    env: { ...process.env, FISCAL_ARCHIVE_DIR: archiveDir },
+    windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', chunk => console.log(`[Fiscal/Coletor] ${String(chunk).trim()}`));
+  child.stderr.on('data', chunk => console.error(`[Fiscal/Coletor] ${String(chunk).trim()}`));
+  child.once('close', code => {
+    fiscalCollectorRunning = false;
+    console.log(`[Fiscal/Coletor] Finalizado com código ${code}.`);
+    void refreshFiscalSummary(true);
+  });
+}
 
 function effectiveLaunchValues(storeId: string, dateKey: string) {
   const launchValues = dataStore.lancamentos?.[storeId]?.[dateKey]?.values || {};
@@ -2248,8 +2480,10 @@ function fiscalMoney(value: any) {
 }
 
 function calculateConfiguredCash(storeId: string, monthKey: string) {
-  const config = dataStore.settings?.customSaldoByStoreMonth?.[storeId]?.[monthKey];
-  if (!config || typeof config !== 'object') return 0;
+  const [year, month] = monthKey.split('-').map(Number);
+  const config = dataStore.settings?.customSaldoByStoreMonth?.[storeId]?.[monthKey]
+    ?? createCounterDefaults(storeId, year, month);
+  if (typeof config !== 'object') return 0;
   const selection = Array.isArray(config.selection) ? config.selection.map(String) : [];
   if (!selection.length) return fiscalMoney(config.total);
   const fallbackDays = Array.isArray(config.days) ? config.days.map(Number) : [];
@@ -2283,12 +2517,28 @@ function readFiscalSummaryFromDisk() {
   }
 }
 
+function fiscalSummaryContent(summary: any) {
+  if (!summary || typeof summary !== 'object') return null;
+  const { updatedAt: _ignoredUpdatedAt, ...content } = summary;
+  return content;
+}
+
 function persistFiscalSummary(summary: any) {
+  const previous = dataStore.settings?.fiscalMobileSummary || readFiscalSummaryFromDisk();
+  if (JSON.stringify(fiscalSummaryContent(previous))
+      === JSON.stringify(fiscalSummaryContent(summary))) {
+    return false;
+  }
   fs.mkdirSync(FISCAL_SUMMARY_DIR, { recursive: true });
   safeWriteJson(FISCAL_SUMMARY_FILE, summary);
   dataStore.settings ||= {};
   dataStore.settings.fiscalMobileSummary = summary;
-  saveDataToFile(dataStore);
+  // O resumo fiscal pertence ao Clipp e não deve regravar os arquivos separados
+  // de Caixa, Fechamento, Lançamentos ou Compras. Apenas o índice leve precisa
+  // receber o novo resumo para o aplicativo e para a sincronização com o Render.
+  safeWriteJson(DATA_FILE, buildLightDataFile(dataStore));
+  scheduleCloudPush();
+  return true;
 }
 
 function readSefazPendingDocuments() {
@@ -2321,6 +2571,26 @@ function readSefazPendingDocuments() {
   return rows;
 }
 
+function readArchivedFiscalKeys() {
+  const keys = new Set<string>();
+  try {
+    const statusFile = path.join(getFiscalArchiveDir(), '_sistema', 'documentos-arquivados.json');
+    const parsed = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+    for (const key of Object.entries(parsed || {})
+      .filter(([, value]: any) => value?.Xml === true || value?.xml === true
+        || value?.Pdf === true || value?.pdf === true)
+      .map(([key]) => String(key))) keys.add(key);
+  } catch { }
+  try {
+    const indexFile = path.join(getFiscalArchiveDir(), '_sistema', 'chaves-arquivadas.txt');
+    for (const line of fs.readFileSync(indexFile, 'utf8').split(/\r?\n/)) {
+      const key = line.trim();
+      if (/^\d{44}$/.test(key)) keys.add(key);
+    }
+  } catch { }
+  return keys;
+}
+
 async function refreshFiscalSummary(forceRefresh = false) {
   if (fiscalSummaryRefreshing) return dataStore.settings?.fiscalMobileSummary || readFiscalSummaryFromDisk();
   const sources = dataStore.settings?.clippSources;
@@ -2328,24 +2598,35 @@ async function refreshFiscalSummary(forceRefresh = false) {
     return dataStore.settings?.fiscalMobileSummary || readFiscalSummaryFromDisk();
   fiscalSummaryRefreshing = true;
   try {
-    const result = await sharedFiscalReader.read({ months: 6, sources, forceRefresh });
+    const result = await sharedFiscalReader.read({ months: 36, sources, forceRefresh });
     const clippDocuments = Array.isArray(result?.documents) ? result.documents : [];
     const knownFiscalKeys = new Set(clippDocuments
       .map((row: any) => `${String(row?.storeId || '')}|${String(row?.accessKey || '').replace(/\D/g, '')}`));
     const sefazDocuments = readSefazPendingDocuments()
       .filter((row: any) => !knownFiscalKeys.has(`${row.storeId}|${row.accessKey}`));
     const allDocuments = [...clippDocuments, ...sefazDocuments];
+    const archivedKeys = readArchivedFiscalKeys();
+    const today = new Date();
+    const cutoff24 = new Date(today.getFullYear(), today.getMonth() - 23, 1);
+    const cutoff36 = new Date(today.getFullYear(), today.getMonth() - 35, 1);
     const documents = allDocuments
-      .filter((row: any) => ['NF de entrada', 'NF não cadastrada'].includes(String(row?.documentType || '')))
+      .filter((row: any) => ['NF de entrada', 'NF não cadastrada', 'NF-e'].includes(String(row?.documentType || '')))
       .map((row: any) => ({
         storeId: String(row.storeId || ''),
         type: String(row.documentType || ''),
         date: String(row.emissionDate || '').slice(0, 10),
+        emissionDate: String(row.emissionDate || ''),
         company: String(row.recipient || 'Empresa não informada'),
         accessKey: String(row.accessKey || '').replace(/\D/g, ''),
         value: Math.round(Number(row.total || 0) * 100) / 100,
+        archived: archivedKeys.has(String(row.accessKey || '').replace(/\D/g, '')),
       }))
-      .filter((row: any) => /^loja[123]$/.test(row.storeId) && /^\d{4}-\d{2}-\d{2}$/.test(row.date))
+      .filter((row: any) => {
+        if (!/^loja[123]$/.test(row.storeId) || !/^\d{4}-\d{2}-\d{2}$/.test(row.date)) return false;
+        if (String(row.company || '').toLocaleUpperCase('pt-BR').includes('SEA TELECOM')) return false;
+        const date = new Date(`${row.date}T00:00:00`);
+        return date >= (row.type === 'NF-e' ? cutoff36 : cutoff24);
+      })
       .sort((a: any, b: any) => b.date.localeCompare(a.date));
     const monthKey = getLocalDateString().slice(0, 7);
     const systemByStore: Record<string, number> = {};
@@ -2354,20 +2635,25 @@ async function refreshFiscalSummary(forceRefresh = false) {
         .filter((row: any) => String(row.storeId || '') === storeId
           && String(row.emissionDate || '').startsWith(monthKey)
           && ['NF-e', 'NFC-e'].includes(String(row.documentType || ''))
-          && String(row.status || '') === 'Autorizada')
+          && String(row.status || '') === 'Autorizada'
+          && row.includedInClippTotal === true)
         .reduce((sum: number, row: any) => sum + Number(row.total || 0), 0) * 100) / 100;
     }
     const summary = {
-      version: 1,
-      months: 6,
+      version: 3,
+      months: 36,
       updatedAt: new Date().toISOString(),
       documents,
       systemMonth: monthKey,
       systemByStore,
     };
-    persistFiscalSummary(summary);
-    console.log(`[Fiscal/Resumo] Atualizado: ${documents.length} documento(s), seis meses.`);
-    return summary;
+    const changed = persistFiscalSummary(summary);
+    if (changed) {
+      console.log(`[Fiscal/Resumo] Alterado: ${documents.length} documento(s), seis meses.`);
+      return summary;
+    }
+    console.log(`[Fiscal/Resumo] Sem alteração: ${documents.length} documento(s). Nenhum arquivo regravado.`);
+    return dataStore.settings?.fiscalMobileSummary || readFiscalSummaryFromDisk() || summary;
   } catch (error) {
     console.error('[Fiscal/Resumo] Não foi possível atualizar; cache anterior preservado:', error);
     return dataStore.settings?.fiscalMobileSummary || readFiscalSummaryFromDisk();
@@ -2382,7 +2668,10 @@ app.get('/api/fiscal/resumo', (_req: Request, res: Response) => {
   return res.json({ success: true, data: summary });
 });
 
-app.get('/api/alcy/indicadores', (_req: Request, res: Response) => {
+app.get('/api/alcy/indicadores', async (req: Request, res: Response) => {
+  if (String(req.query.refresh || '') === '1') {
+    await refreshFiscalSummary(true);
+  }
   const summary = dataStore.settings?.fiscalMobileSummary || readFiscalSummaryFromDisk();
   const monthKey = getLocalDateString().slice(0, 7);
   if (!summary || summary.systemMonth !== monthKey || !summary.systemByStore) {
@@ -2397,8 +2686,11 @@ app.get('/api/alcy/indicadores', (_req: Request, res: Response) => {
       storeId,
       value: missingInvoices,
       missingInvoices,
+      cash,
+      system,
     };
   });
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   return res.json({ success: true, data: { month: monthKey, updatedAt: summary?.updatedAt || null, stores } });
 });
 // ==================== APIs REST ====================
@@ -2766,6 +3058,51 @@ app.post('/api/sync/save', (req: Request, res: Response) => {
     syncMeta,
     cloudSyncId,
   } = req.body;
+  if (source === 'program' && caixa && typeof caixa === 'object') {
+    const auditEvents = Array.isArray(programAuditEvents) ? programAuditEvents : [];
+    const rejectedDays = summarizeCaixaPayload(caixa).flatMap(({ storeId, date, counts }) => {
+      if (Object.values(counts).some(count => count > 0)) return [];
+      const previousDay = dataStore.caixa?.[storeId]?.[date];
+      const unconfirmed = CAIXA_ITEM_CATEGORIES.flatMap(category =>
+        (Array.isArray(previousDay?.[category]) ? previousDay[category] : [])
+          .filter((item: any) => !auditEvents.some(event =>
+            programDeleteEventMatchesItem(event, { storeId, date, category, item }))));
+      return unconfirmed.length ? [{ storeId, date, protectedItems: unconfirmed.length }] : [];
+    });
+    if (rejectedDays.length) {
+      appendSyncAudit({
+        ts: getLocalDateTimeString(), event: 'program_empty_caixa_day_rejected', source,
+        clientId: sanitizeLogText(clientId), machineName: sanitizeLogText(machineName),
+        clientIp: getClientIp(req), days: rejectedDays,
+      });
+      return res.status(409).json({
+        success: false,
+        error: 'empty_caixa_day_rejected',
+        message: 'O servidor preservou o dia com movimento. Recarregue o Caixa antes de sincronizar.',
+      });
+    }
+  }
+  const dataStoreBeforeRequest = JSON.stringify(dataStore);
+  const previousSalesPassword = normalizeSalesPassword(dataStore.settings?.senhaVendas);
+  const auditSalesPasswordSync = (event: string) => appendSyncAudit({
+    ts: getLocalDateTimeString(),
+    event,
+    source: source === 'site' || source === 'program' ? source : 'other',
+    clientId: sanitizeLogText(clientId),
+    machineName: sanitizeLogText(machineName),
+    clientIp: getClientIp(req),
+  });
+  if (settings && Object.hasOwn(settings, 'senhaVendas') && !normalizeSalesPassword(settings.senhaVendas)) {
+    delete settings.senhaVendas;
+    auditSalesPasswordSync('sales_password_empty_sync_ignored');
+  }
+  if (lancamentos && typeof lancamentos === 'object') {
+    const invalidLaunchDate = Object.values(lancamentos as Record<string, any>)
+      .flatMap((byDate: any) => Object.keys(byDate || {}))
+      .find(isDateBeforeMinimum);
+    if (invalidLaunchDate) return res.status(400).json({ success: false,
+      message: `Não é permitido criar ou alterar lançamentos anteriores a ${MIN_OPERATION_YEAR}.` });
+  }
   if (DEBUG_SYNC) {
     console.log('[DEBUG] Sync/Save recebido');
   console.log('[DEBUG] Lancamentos:', lancamentos ? 'SIM' : 'NÃO');
@@ -2801,6 +3138,19 @@ app.post('/api/sync/save', (req: Request, res: Response) => {
     ? programAuditEvents.map((ev: any) => ({ ...programEventContext, ...ev }))
     : [];
   if (source === 'program' && caixa) {
+    const storeDays = summarizeCaixaPayload(caixa);
+    const incomingCount = storeDays.reduce((total, day) => total +
+      Object.values(day.counts).reduce((count, value) => count + value, 0), 0);
+    const addedCount = storeDays.reduce((total, day) => total +
+      Object.entries(day.counts).reduce((count, [category, value]) => count +
+        Math.max(0, value - (dataStore.caixa?.[day.storeId]?.[day.date]?.[category]?.length || 0)), 0), 0);
+    if (addedCount >= 20) {
+      appendSyncAudit({ ts: getLocalDateTimeString(), event: 'large_caixa_sync_received', source,
+        clientId: sanitizeLogText(clientId), machineName: sanitizeLogText(machineName),
+        clientIp: getClientIp(req), serverRevision: dataStore._syncMeta?.caixaFechamentoVersion ?? 0,
+        clientRevision: syncMeta?.caixaFechamentoVersion ?? req.body?._syncMeta?.caixaFechamentoVersion,
+        incomingCount, addedCount, storeDays });
+    }
     appendCaixaMovementLog({
       ts: getLocalDateTimeString(),
       event: 'program_caixa_payload_received',
@@ -2809,7 +3159,7 @@ app.post('/api/sync/save', (req: Request, res: Response) => {
       machineName: sanitizeLogText(machineName),
       syncVersion: Number(syncMeta?.caixaFechamentoVersion ?? req.body?._syncMeta?.caixaFechamentoVersion),
       auditEventsCount: normalizedProgramAuditEvents.length,
-      storeDays: summarizeCaixaPayload(caixa || {}),
+      storeDays,
     });
   }
   if (source === 'program' && normalizedProgramAuditEvents.length > 0) {
@@ -2824,6 +3174,11 @@ app.post('/api/sync/save', (req: Request, res: Response) => {
         storeId: sanitizeLogText(event?.storeId || event?.store || event?.loja),
         date: sanitizeLogText(event?.date || event?.data || event?.day),
         field: sanitizeLogText(event?.field || event?.category || event?.categoria || event?.tipo || event?.typeName),
+        itemId: sanitizeLogText(event?.itemId || event?.annotationId || event?.productId || event?.idItem),
+        oldField: sanitizeLogText(event?.oldField),
+        newField: sanitizeLogText(event?.newField),
+        oldDescription: sanitizeLogText(event?.oldDescription),
+        newDescription: sanitizeLogText(event?.newDescription),
         details: sanitizeLogText(event?.details || event?.description || event?.descricao),
         oldValue: event?.oldValue,
         newValue: event?.newValue,
@@ -2871,6 +3226,10 @@ app.post('/api/sync/save', (req: Request, res: Response) => {
       if (has('historicalPurchaseXmlPath') && typeof settings.historicalPurchaseXmlPath === 'string') {
         partialSettings.historicalPurchaseXmlPath = settings.historicalPurchaseXmlPath.trim();
       }
+      if (has('fiscalArchivePath') && typeof settings.fiscalArchivePath === 'string') {
+        const requestedPath = settings.fiscalArchivePath.trim();
+        partialSettings.fiscalArchivePath = requestedPath || 'arquivo-fiscal-central';
+      }
       if (has('purchaseEntries') || has('purchaseOptions')) {
         appendPurchaseMovementLog({
           ts: getLocalDateTimeString(),
@@ -2916,6 +3275,9 @@ app.post('/api/sync/save', (req: Request, res: Response) => {
       }
       if (changed) {
         saveDataToFile(dataStore);
+        if (normalizeSalesPassword(dataStore.settings?.senhaVendas) !== previousSalesPassword) {
+          auditSalesPasswordSync('sales_password_sync_changed');
+        }
         return res.json({
           success: true,
           partial: true,
@@ -3365,7 +3727,11 @@ app.post('/api/sync/save', (req: Request, res: Response) => {
     dataStore.lancamentos = lancamentos;
   }
   
-  saveDataToFile(dataStore);
+  const dataStoreChanged = dataStoreBeforeRequest !== JSON.stringify(dataStore);
+  if (dataStoreChanged) saveDataToFile(dataStore, source === 'program' ? 'program' : 'site');
+  if (normalizeSalesPassword(dataStore.settings?.senhaVendas) !== previousSalesPassword) {
+    auditSalesPasswordSync('sales_password_sync_changed');
+  }
   const ignoredFields: string[] = [];
   if (caixa && !caixaSourceAllowed) ignoredFields.push('caixa');
   if (fechamento && !fechamentoSourceAllowed) ignoredFields.push('fechamento');
@@ -3429,6 +3795,42 @@ app.get('/api/sync/load', (_req: Request, res: Response) => {
     },
     timestamp: getLocalDateTimeString()
   });
+});
+
+// O aplicativo carrega somente a área que o usuário abriu. Isso mantém cada
+// resposta pequena e evita transferir Caixa, Compras e Fiscal ao mesmo tempo.
+app.get('/api/mobile/section/:section', (req: Request, res: Response) => {
+  const section = String(req.params.section || '').toLowerCase();
+  const settings = dataStore.settings || {};
+  const commonSettings = {
+    caixaCategories: settings.caixaCategories || [],
+    fechamentoCategories: settings.fechamentoCategories || [],
+    fieldMappingLan1: settings.fieldMappingLan1 || [],
+    fieldMappingLan2: settings.fieldMappingLan2 || [],
+  };
+  const data: Record<string, any> = {
+    settings: commonSettings,
+    stores: {}, caixa: {}, fechamento: {}, lancamentos: {},
+  };
+  if (section === 'fechamento' || section === 'dashboard') {
+    data.stores = dataStore.stores || {};
+    data.fechamento = dataStore.fechamento || {};
+    data.lancamentos = dataStore.lancamentos || {};
+  } else if (section === 'compras') {
+    data.settings = {
+      ...commonSettings,
+      purchaseEntries: settings.purchaseEntries || readPurchaseEntries(),
+      purchaseOptions: settings.purchaseOptions || {},
+    };
+  } else if (section === 'fiscal') {
+    data.settings = {
+      ...commonSettings,
+      fiscalMobileSummary: settings.fiscalMobileSummary || readFiscalSummaryFromDisk() || {},
+    };
+  } else {
+    return res.status(400).json({ success: false, message: 'Área do aplicativo inválida.' });
+  }
+  return res.json({ success: true, data, timestamp: getLocalDateTimeString() });
 });
 
 // Rota alternativa com userId (para compatibilidade)
@@ -3527,6 +3929,12 @@ app.post('/api/compras/:year/:month', (req: Request, res: Response) => {
     : Array.isArray(req.body?.purchaseEntries)
       ? req.body.purchaseEntries
       : [];
+  if (!/^\d{4}$/.test(year) || Number(year) < MIN_OPERATION_YEAR
+      || entries.some((entry: any) => [entry?.dueDate, entry?.issueDate, entry?.paidDate]
+        .some(isDateBeforeMinimum))) {
+    return res.status(400).json({ success: false,
+      message: `Não é permitido criar ou alterar compras anteriores a ${MIN_OPERATION_YEAR}.` });
+  }
   const currentEntries = Array.isArray(dataStore.settings?.purchaseEntries?.[monthKey])
     ? dataStore.settings.purchaseEntries[monthKey]
     : [];
@@ -3664,10 +4072,21 @@ app.get('/api/dashboard/:year', (req: Request, res: Response) => {
     Object.entries(dataStore.stores || {}).forEach(([storeId, store]: [string, any]) => {
       const monthData = (store?.months || []).find((m: any) => Number(m?.year) === year && Number(m?.month) === month);
       const categories = Array.isArray(store?.categories) ? store.categories : [];
-      const vendas = (monthData?.entries || []).reduce((sum: number, entry: any) => {
+      const valuesByDay = new Map<string, Record<string, number>>();
+      for (const entry of monthData?.entries || []) {
+        if (typeof entry?.date === 'string' && entry.date.startsWith(`${monthKey}-`)) {
+          valuesByDay.set(entry.date, entry.values || {});
+        }
+      }
+      for (const [date, entry] of Object.entries(dataStore.lancamentos?.[storeId] || {}) as [string, any][]) {
+        if (date.startsWith(`${monthKey}-`)) {
+          valuesByDay.set(date, { ...valuesByDay.get(date), ...(entry?.values || {}) });
+        }
+      }
+      const vendas = Array.from(valuesByDay.values()).reduce((sum, values) => {
         const entryTotal = categories.reduce((entrySum: number, cat: any) => {
           if (cat?.operation === 'null') return entrySum;
-          const value = Number(entry?.values?.[cat?.id] || 0);
+          const value = Number(values[cat?.id] || 0);
           return entrySum + (cat?.operation === 'subtract' ? -value : value);
         }, 0);
         return sum + entryTotal;
@@ -3946,4 +4365,10 @@ app.listen(PORT, '0.0.0.0', () => {
   startCloudSyncKeepAlive();
   setTimeout(() => void refreshFiscalSummary(true), 5_000);
   setInterval(() => void refreshFiscalSummary(false), fiscalSummaryRefreshMs);
+  setTimeout(runFiscalCollector, 90_000);
+  setInterval(runFiscalCollector, 65 * 60_000);
+  // Aproveita automaticamente XML/PDF que o Clipp Store grava nas três lojas,
+  // inclusive NF-e e NFC-e de saída, sem consultar novamente a SEFAZ.
+  setTimeout(runClippArchiveImport, 4 * 60_000);
+  setInterval(runClippArchiveImport, 4 * 60 * 60_000);
 });
