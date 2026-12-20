@@ -2407,6 +2407,38 @@ const nativeHandlers = createNativeHandlers({
 });
 registerNativeRoutes(app, nativeHandlers);
 
+// Leitura móvel do arquivo fiscal. O aplicativo usa esta rota somente para
+// documentos já marcados como arquivados; nenhuma escrita é permitida aqui.
+app.get('/api/mobile/fiscal-document/:accessKey', (req: Request, res: Response) => {
+  const key = String(req.params.accessKey || '').replace(/\D/g, '');
+  if (key.length !== 44)
+    return res.status(400).json({ success: false, message: 'Chave fiscal inválida.' });
+  const cache = path.join(DATA_DIR, 'fiscal-document-cache', `${key}.pdf`);
+  const root = getFiscalArchiveDir();
+  const year = `20${key.slice(2, 4)}`;
+  const month = key.slice(4, 6);
+  const candidates = [cache];
+  try {
+    for (const item of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!item.isDirectory() || item.name === '_sistema') continue;
+      candidates.push(path.join(root, item.name, 'PDF', year, month, `${key}.pdf`));
+    }
+  } catch { /* arquivo fiscal ainda não configurado nesta máquina */ }
+  const file = candidates.find(candidate => {
+    try {
+      const descriptor = fs.openSync(candidate, 'r');
+      const header = Buffer.alloc(5);
+      const count = fs.readSync(descriptor, header, 0, 5, 0);
+      fs.closeSync(descriptor);
+      return count === 5 && header.toString('ascii') === '%PDF-';
+    } catch { return false; }
+  });
+  if (!file) return res.status(404).json({ success: false, message: 'PDF ainda não disponível neste servidor.' });
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  return res.sendFile(file);
+});
+
 const fiscalSummaryRefreshMs = Math.max(30_000,
   Number(process.env.FISCAL_SUMMARY_REFRESH_MS || 30_000));
 let fiscalSummaryRefreshing = false;
